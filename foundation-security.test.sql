@@ -28,6 +28,8 @@ begin
     (store_a, business_a, 'A1'), (store_a2, business_a, 'A2'), (store_b, business_b, 'B1');
   insert into public.staff_store_access (business_id, user_id, store_id) values
     (business_a, cashier_a, store_a), (business_a, manager_a, store_a);
+  -- Operational stores now need a per-store entitlement as well as business access.
+  update public.stores set access_until=now()+interval '1 day' where id in (store_a,store_a2,store_b);
 
   -- Unlike a postgres-only smoke test, all access checks below run as the API role.
   perform set_config('request.jwt.claim.sub', owner_a::text, true);

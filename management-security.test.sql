@@ -1,0 +1,87 @@
+-- Run in ONE request. All synthetic identities and data are rolled back; no emails.
+begin;
+create temporary table management_test_result(status text,assertions integer);
+do $$
+declare
+  owner_a uuid:=gen_random_uuid(); owner_b uuid:=gen_random_uuid(); manager_a uuid:=gen_random_uuid(); cashier_a uuid:=gen_random_uuid();
+  stranger uuid:=gen_random_uuid(); unconfirmed uuid:=gen_random_uuid(); recipient uuid:=gen_random_uuid();
+  business_a uuid:=gen_random_uuid(); business_b uuid:=gen_random_uuid();
+  store_a uuid:=gen_random_uuid(); store_a2 uuid:=gen_random_uuid(); store_b uuid:=gen_random_uuid(); draft uuid;
+  invite uuid; cashier_invite uuid; pending_invite uuid; result uuid; assertions integer:=0;
+begin
+  insert into auth.users(id,email,email_confirmed_at) values
+    (owner_a,owner_a::text||'@example.invalid',now()),(owner_b,owner_b::text||'@example.invalid',now()),
+    (manager_a,manager_a::text||'@example.invalid',now()),(cashier_a,cashier_a::text||'@example.invalid',now()),
+    (stranger,stranger::text||'@example.invalid',now()),(recipient,recipient::text||'@example.invalid',now()),(unconfirmed,unconfirmed::text||'@example.invalid',null);
+  insert into public.businesses(id,name,access_until) values(business_a,'Synthetic A',now()+interval '1 day'),(business_b,'Synthetic B',now()+interval '1 day');
+  insert into public.business_memberships(business_id,user_id,role) values(business_a,owner_a,'owner'),(business_b,owner_b,'owner');
+  insert into public.stores(id,business_id,name,access_until) values(store_a,business_a,'A1',now()+interval '1 day'),(store_a2,business_a,'A2',now()+interval '1 day'),(store_b,business_b,'B1',now()+interval '1 day');
+  perform set_config('request.jwt.claim.sub',owner_a::text,true); perform set_config('role','anon',true);
+  begin perform public.manage_workspace(business_a,'store.create','{"name":"Denied"}'); raise exception 'Anonymous command allowed'; exception when insufficient_privilege then assertions:=assertions+1; end;
+  perform set_config('role','authenticated',true);
+  draft:=public.manage_workspace(business_a,'store.create','{"name":" Draft ","access_until":"2099-01-01"}');
+  if not exists(select 1 from public.stores where id=draft and name='Draft' and access_until is null) then raise exception 'Draft creation/entitlement safety failed'; end if; assertions:=assertions+1;
+  begin perform public.manage_workspace(business_a,'store.create','{"name":"draft"}'); raise exception 'Duplicate store allowed'; exception when unique_violation then assertions:=assertions+1; end;
+  begin update public.stores set access_until=now()+interval '1 year' where id=draft; raise exception 'Direct entitlement write allowed'; exception when insufficient_privilege then assertions:=assertions+1; end;
+  begin insert into public.customers(business_id,store_id,name,primary_phone,line_count) values(business_a,draft,'Denied','+12125550199',1); raise exception 'Unpaid store operational'; exception when insufficient_privilege then assertions:=assertions+1; end;
+  begin perform public.manage_workspace(business_b,'store.rename',jsonb_build_object('id',store_b,'name','Denied')); raise exception 'Cross-tenant mutation allowed'; exception when insufficient_privilege then assertions:=assertions+1; end;
+  begin perform public.manage_workspace(business_a,'invitation.create',jsonb_build_object('store_id',draft,'name','Denied','email',recipient::text||'@example.invalid','role','cashier')); raise exception 'Draft invitation allowed'; exception when insufficient_privilege then assertions:=assertions+1; end;
+  begin perform public.manage_workspace(business_a,'invitation.create',jsonb_build_object('store_id',store_a,'name','Denied','email',recipient::text||'@example.invalid','role','owner')); raise exception 'Owner invitation allowed'; exception when invalid_parameter_value then assertions:=assertions+1; end;
+  invite:=public.manage_workspace(business_a,'invitation.create',jsonb_build_object('store_id',store_a,'name','Test manager','email',manager_a::text||'@example.invalid','role','manager'));
+  begin perform public.manage_workspace(business_a,'invitation.create',jsonb_build_object('store_id',store_a,'name','Duplicate','email',manager_a::text||'@example.invalid','role','cashier')); raise exception 'Duplicate pending invite allowed'; exception when unique_violation then assertions:=assertions+1; end;
+  perform set_config('request.jwt.claim.sub',stranger::text,true);
+  if exists(select 1 from public.team_invitations where id=invite) then raise exception 'Invite exposed to stranger'; end if; assertions:=assertions+1;
+  begin perform public.accept_team_invitation(invite); raise exception 'Wrong email accepted'; exception when insufficient_privilege then assertions:=assertions+1; end;
+  perform set_config('request.jwt.claim.sub',unconfirmed::text,true);
+  begin perform public.accept_team_invitation(invite); raise exception 'Unconfirmed user accepted'; exception when insufficient_privilege then assertions:=assertions+1; end;
+  perform set_config('request.jwt.claim.sub',manager_a::text,true);
+  if not exists(select 1 from public.team_invitations where id=invite) then raise exception 'Recipient cannot see invite'; end if; assertions:=assertions+1;
+  result:=public.accept_team_invitation(invite);
+  if result<>business_a or not exists(select 1 from public.business_memberships where business_id=business_a and user_id=manager_a and role='manager') then raise exception 'Manager membership missing'; end if; assertions:=assertions+1;
+  if (select count(*) from public.stores where business_id=business_a)<>1 then raise exception 'Manager store isolation failed'; end if; assertions:=assertions+1;
+  result:=public.accept_team_invitation(invite);
+  if (select count(*) from public.staff_store_access where business_id=business_a and user_id=manager_a)<>1 then raise exception 'Retry duplicated assignment'; end if; assertions:=assertions+1;
+  begin perform public.manage_workspace(business_a,'store.create','{"name":"Denied"}'); raise exception 'Manager created store'; exception when insufficient_privilege then assertions:=assertions+1; end;
+  begin perform public.manage_workspace(business_a,'invitation.create',jsonb_build_object('store_id',store_a,'name','Denied','email',recipient::text||'@example.invalid','role','manager')); raise exception 'Manager invited manager'; exception when insufficient_privilege then assertions:=assertions+1; end;
+  begin perform public.manage_workspace(business_a,'invitation.create',jsonb_build_object('store_id',store_a2,'name','Denied','email',recipient::text||'@example.invalid','role','cashier')); raise exception 'Manager invited outside assigned store'; exception when insufficient_privilege then assertions:=assertions+1; end;
+  cashier_invite:=public.manage_workspace(business_a,'invitation.create',jsonb_build_object('store_id',store_a,'name','Test cashier','email',cashier_a::text||'@example.invalid','role','cashier'));
+  pending_invite:=public.manage_workspace(business_a,'invitation.create',jsonb_build_object('store_id',store_a,'name','Test recipient','email',recipient::text||'@example.invalid','role','cashier'));
+  perform set_config('request.jwt.claim.sub',cashier_a::text,true);
+  result:=public.accept_team_invitation(cashier_invite);
+  if not hiba_private.can_access_store(business_a,store_a,true) or hiba_private.can_access_store(business_a,store_a2,true) then raise exception 'Cashier assignment failed'; end if; assertions:=assertions+1;
+  begin perform public.manage_workspace(business_a,'store.rename',jsonb_build_object('id',store_a,'name','Denied')); raise exception 'Cashier management allowed'; exception when insufficient_privilege then assertions:=assertions+1; end;
+  if exists(select 1 from public.business_memberships where business_id=business_a and user_id<>cashier_a) then raise exception 'Cashier sees other memberships'; end if; assertions:=assertions+1;
+  perform set_config('request.jwt.claim.sub',manager_a::text,true);
+  result:=public.manage_workspace(business_a,'staff.status',jsonb_build_object('id',cashier_a,'active',false));
+  perform set_config('request.jwt.claim.sub',cashier_a::text,true);
+  if hiba_private.can_access_store(business_a,store_a,false) then raise exception 'Suspended cashier retains stale JWT access'; end if; assertions:=assertions+1;
+  result:=public.accept_team_invitation(cashier_invite);
+  if hiba_private.can_access_store(business_a,store_a,false) then raise exception 'Old invite reactivated suspended member'; end if; assertions:=assertions+1;
+  perform set_config('request.jwt.claim.sub',manager_a::text,true);
+  result:=public.manage_workspace(business_a,'staff.status',jsonb_build_object('id',cashier_a,'active',true));
+  begin perform public.manage_workspace(business_a,'staff.status',jsonb_build_object('id',owner_a,'active',false)); raise exception 'Manager suspended owner'; exception when insufficient_privilege then assertions:=assertions+1; end;
+  begin perform public.manage_workspace(business_a,'staff.status',jsonb_build_object('id',cashier_a,'active',null)); raise exception 'NULL active accepted'; exception when invalid_parameter_value then assertions:=assertions+1; end;
+  perform set_config('request.jwt.claim.sub',owner_a::text,true);
+  result:=public.manage_workspace(business_a,'staff.status',jsonb_build_object('id',manager_a,'active',false));
+  perform set_config('request.jwt.claim.sub',recipient::text,true);
+  begin perform public.accept_team_invitation(pending_invite); raise exception 'Suspended inviter invite accepted'; exception when insufficient_privilege then assertions:=assertions+1; end;
+  perform set_config('request.jwt.claim.sub',owner_a::text,true);
+  result:=public.manage_workspace(business_a,'staff.status',jsonb_build_object('id',manager_a,'active',true));
+  result:=public.manage_workspace(business_a,'store.archive',jsonb_build_object('id',store_a));
+  perform set_config('request.jwt.claim.sub',cashier_a::text,true);
+  if hiba_private.can_access_store(business_a,store_a,false) then raise exception 'Archived store visible to cashier'; end if; assertions:=assertions+1;
+  perform set_config('request.jwt.claim.sub',owner_a::text,true);
+  result:=public.manage_workspace(business_a,'store.restore',jsonb_build_object('id',store_a));
+  if not exists(select 1 from public.stores where id=store_a and access_until=now()+interval '1 day') then raise exception 'Restore changed expiry'; end if; assertions:=assertions+1;
+  begin perform public.manage_workspace(business_a,'staff.status',jsonb_build_object('id',owner_a,'active',false)); raise exception 'Owner self-suspension allowed'; exception when insufficient_privilege then assertions:=assertions+1; end;
+  if not exists(select 1 from public.workspace_events where target_id=draft and actor_id=owner_a and action='store.create') then raise exception 'Missing audit attribution'; end if; assertions:=assertions+1;
+  begin delete from public.workspace_events where business_id=business_a; raise exception 'Audit deletion allowed'; exception when insufficient_privilege then assertions:=assertions+1; end;
+  perform set_config('role','postgres',true);
+  update public.businesses set access_until=now()-interval '1 hour' where id=business_a;
+  perform set_config('role','authenticated',true);
+  begin perform public.manage_workspace(business_a,'store.create','{"name":"Denied"}'); raise exception 'Expired business mutation allowed'; exception when insufficient_privilege then assertions:=assertions+1; end;
+  perform set_config('role','postgres',true);
+  insert into management_test_result values('PASS',assertions);
+end $$;
+select * from management_test_result;
+rollback;
