@@ -1,5 +1,21 @@
 # Hiba delivery status — September 30, 2026
 
+## October 1: store setup and scoped development access
+
+- Subscription setup now links back to business setup. Verified owners can add
+  and rename store drafts before payment; the current store list survives navigation.
+- `prepare_store` checks verified, active ownership in the database. This exception
+  permits store metadata only, not customer/reward operations or staff invitations.
+- An administrative, private business development grant can cover subsequently
+  added stores. Every store inherits the same fixed expiry, with an audit record.
+  Clients cannot issue or extend grants. There is no public billing bypass.
+- The requested business received 30 days on October 1, ending October 31, 2026,
+  at 11:57 AM America/New_York. No payment, card collection or auto-renewal.
+- New regression suite: `store-preparation-security.test.sql` (26 assertions),
+  plus the existing 111 database assertions. Synthetic fixtures are rolled back.
+- Supabase type generation requires preserving the documented onboarding Insert
+  override: only the three names are client writable; the trigger creates IDs.
+
 ## Implemented wireless core
 
 Role-specific overview screens now share a premium, quiet dashboard shell: green

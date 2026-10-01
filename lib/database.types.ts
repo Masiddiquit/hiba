@@ -104,6 +104,7 @@ export type Database = {
           store_name: string
           user_id: string
         }
+        // Trigger generates identity/foreign keys; column grants permit only these names.
         Insert: {
           business_name: string
           owner_name: string
@@ -710,6 +711,14 @@ export type Database = {
       }
       manage_workspace: {
         Args: { operation: string; payload: Json; target_business: string }
+        Returns: string
+      }
+      prepare_store: {
+        Args: {
+          store_name: string
+          target_business: string
+          target_store?: string
+        }
         Returns: string
       }
       program_command: {

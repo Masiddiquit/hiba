@@ -19,5 +19,6 @@ export async function manageWorkspace(_previous: FormState, form: FormData): Pro
   } catch { return { error: 'Connection interrupted. Refresh and check the list before retrying.' }; }
   revalidatePath('/dashboard', 'layout');
   revalidatePath('/join');
+  revalidatePath('/onboarding');
   return { success: input.operation === 'invitation.create' ? 'Invitation saved for 7 days. No invitation email was sent: ask the person to register or log in with that exact email, then open /join.' : 'Change saved and recorded in the activity log.' };
 }
